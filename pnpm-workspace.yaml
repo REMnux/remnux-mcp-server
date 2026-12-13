@@ -104,7 +104,11 @@ overrides:
   # 7.x <=7.6.4 and GHSA-f38q-mgvj-vph7 affects <=7.6.2, so 7.6.5 is the real floor;
   # the previous open-ended '>=7.5.8' both permitted vulnerable 7.x and crossed into
   # 8.x, where all three current advisories live and dockerode declares no support.
-  'protobufjs@<7.6.5': '>=7.6.5 <8'
+  # Floor RAISED from 7.6.5: GHSA-85hq-9rm8-3w8q and GHSA-vr58-973w-rrxh affect
+  # <=7.6.5, so 7.6.5 was itself inside a vulnerable range. Both are patched at
+  # 7.6.6. Checked on 2026-12-13 against every published protobufjs advisory:
+  # none affects 7.6.6.
+  'protobufjs@<7.6.6': '>=7.6.6 <8'
   # RESOLVED 2026-10-29: no qs rule. express 5.3.0 declares qs ^6.16.0, which
   # already excludes every advisory the old rule 'qs@<6.16.0': '>=6.16.0 <7'
   # guarded against (GHSA-q8mj-m7cp-5q26, GHSA-w7fw-mjwx-w883, GHSA-x5fp-wj9c-mxmx,
