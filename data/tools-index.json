@@ -1,6 +1,6 @@
 {
   "version": "1.1.0",
-  "updated": "2026-10-21",
+  "updated": "2026-12-14",
   "tools": [
     {
       "command": "1768",
@@ -2128,7 +2128,7 @@
       "name": "SSView",
       "category": "Analyze Documents: Microsoft Office",
       "description": "Analyze OLE2 Structured Storage files.",
-      "website": "https://www.mitec.cz/ssv.html",
+      "website": "https://www.mitec.cz/mssv.html",
       "architectures": [
         "amd64"
       ],
