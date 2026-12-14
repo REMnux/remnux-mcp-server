@@ -93,7 +93,7 @@ const NOTE_REFERENCED =
   "any given run; confirm runtime use dynamically if the distinction matters.";
 
 const NOTE_NO_XREFS =
-  "No direct code cross-reference to this string was found by static analysis (radare2 aa; aar). This is NOT " +
+  "No direct code cross-reference to this string was found by static analysis (radare2). This is NOT " +
   "evidence the string is unused. The reference may be computed at runtime (pointer arithmetic, indexing into a " +
   "string table, stack/heap-built copies), resolved indirectly (pointer tables, relocations, vtables/RTTI), " +
   "reachable only from code the analyzer did not recover (packed/encrypted/obfuscated regions, overlays, or " +

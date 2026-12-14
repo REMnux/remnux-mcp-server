@@ -189,7 +189,7 @@ export const verifyStringUsageSchema = z.object({
   file: z.string().describe("Filename relative to the samples directory, or an absolute path in local mode."),
   query: z.string().describe("The string (or substring) to locate in the binary and cross-reference against code."),
   depth: z.enum(["standard", "deep"]).optional().describe(
-    "Analysis depth: 'standard' (radare2 aa; aar — default) or 'deep' (aaa — slower, more thorough)."
+    "Analysis depth: 'standard' (radare2 aa; aar, plus aae emulation for non-x86 code — default) or 'deep' (aaa — slower, more thorough)."
   ),
   max_matches: z.number().optional().describe("Cap on the number of distinct matching strings to classify (default 50)."),
 });

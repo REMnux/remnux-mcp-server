@@ -19,7 +19,8 @@ import {
 import { selectMatches, classifyMatch, type ClassifyContext } from "../analysis/string-usage.js";
 
 const BASIS =
-  "Static string enumeration (radare2 izj) plus code cross-reference analysis (aa; aar; axt). 'referenced_from_code' " +
+  "Static string enumeration (radare2 izj) plus code cross-reference analysis (aa; aar; axt, with ESIL emulation " +
+  "(aae) added for non-x86 code). 'referenced_from_code' " +
   "means an instruction references the string; 'no_code_xrefs_detected' is a complete-analysis null result and is " +
   "NOT proof the string is unused; 'unknown' means analysis was incomplete/unreliable (packed, timed out, version " +
   "drift) and is never a negative. This is a static check — confirm runtime behavior dynamically.";
@@ -29,6 +30,39 @@ const R2_FLAGS = ["-2", "-q", "-N", "-e", "scr.color=0", "-e", "log.quiet=true"]
 
 /** Total distinct string addresses fed to the (expensive) xref pass. */
 const VADDR_CAP = 40;
+
+/**
+ * Whether the standard analysis needs ESIL emulation (aae) to resolve string references.
+ * `arch` is radare2's own `iIj` arch field (x86, arm, mips, ppc, riscv, cil...), so the
+ * decision follows the code radare2 will analyze. It is not read from the `file` output,
+ * which starts with the sample's path, so a name like `bot.x86_64` would steer it, and it
+ * would list both slices of a universal Mach-O.
+ * x86 code loads a string's address with one instruction (an absolute or RIP-relative
+ * operand), which `aar` resolves. ARM, MIPS, PowerPC, RISC-V and similar architectures build
+ * the address from two instructions (adrp + add, lui + addiu), which only emulation resolves.
+ * On an arm64 PE, `aa; aar` found a code xref for 1 of 481 strings and `aa; aar; aae` for 53;
+ * the ones inspected were `add xN, xM, str.X` address loads. x86 is left on `aa; aar` on
+ * purpose: on an x86-64 PE, `aae` raised the strings with a code xref from 44 to 48, and at
+ * least one addition was an emulation artifact (`and dword [rbx + 0x24], 0` counted as a
+ * string reference), which would become a false `referenced_from_code` result. Emulation
+ * can produce such artifacts on any architecture; off x86 that risk is accepted, because
+ * without emulation the check misses nearly every reference. An unknown arch (iIj failed)
+ * gets emulation too, since skipping it can produce a false "no code xrefs" result.
+ */
+export function needsEmulation(arch: string | undefined): boolean {
+  return arch !== "x86";
+}
+
+/** radare2's arch for the file (`iIj`), or undefined when it cannot be read. */
+async function readR2Arch(connector: HandlerDeps["connector"], filePath: string): Promise<string | undefined> {
+  try {
+    const r = await connector.execute(["r2", ...R2_FLAGS, "-c", "iIj", filePath], { timeout: 30000 });
+    const arch = (JSON.parse(r.stdout || "") as { arch?: unknown }).arch;
+    return typeof arch === "string" && arch !== "" ? arch : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStringUsageArgs) {
   const startTime = Date.now();
@@ -156,7 +190,8 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
 
     // Pass 2 — one analyzed session: version, sections, functions, per-vaddr xrefs.
     const deep = args.depth === "deep";
-    const analysisCmd = deep ? "aaa" : "aa; aar";
+    const arch = deep ? undefined : await readR2Arch(connector, filePath);
+    const analysisCmd = deep ? "aaa" : needsEmulation(arch) ? "aa; aar; aae" : "aa; aar";
     const parts = ["?V", analysisCmd, `?e ${R2_MARKERS.sections}`, "iSj", `?e ${R2_MARKERS.functions}`, "aflj"];
     for (const v of queried) {
       const h = "0x" + v.toString(16);
@@ -164,11 +199,15 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     }
     const soft = deep ? 60 : 20;
     let split: ReturnType<typeof splitMarkedR2Output> | undefined;
+    // A normal run exits 0. A non-zero exit (radare2 crashed partway, as a malformed sample
+    // can make it) means the output may stop before some xref blocks, so no negative is allowed.
+    let exitOk = false;
     try {
       const r = await connector.execute(
         [...["r2"], ...R2_FLAGS, "-e", `anal.timeout=${soft}`, "-c", parts.join("; "), filePath],
         { timeout: deep ? 120000 : 45000 },
       );
+      exitOk = r.exitCode === 0;
       split = splitMarkedR2Output(r.stdout || "");
     } catch {
       /* timeout / kill → unknown below */
@@ -190,7 +229,13 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
       isCodeFile: true,
       fileType,
       schemaKnown: !!split.version,
-      analysisComplete: !split.truncated && functions.length > 0,
+      // Every queried address must have its axtj block: a block that is missing or empty means
+      // the output stopped early, so the run as a whole does not count as complete.
+      analysisComplete:
+        exitOk &&
+        !split.truncated &&
+        functions.length > 0 &&
+        [...queried].every((v) => (split!.xrefsByVaddr.get("0x" + v.toString(16)) ?? "").trim() !== ""),
       obscured,
     };
 
@@ -199,10 +244,15 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
       let rawAnomaly = false;
       for (const v of g.vaddrs) {
         const raw = split!.xrefsByVaddr.get("0x" + v.vaddr.toString(16));
-        if (raw === undefined) continue;
+        // axtj prints "[]" when nothing references the address, so a missing or empty block
+        // means the output stopped early: this address was never answered.
+        if (raw === undefined || raw.trim() === "") {
+          rawAnomaly = true;
+          continue;
+        }
         const parsed = parseR2Xrefs(raw);
         const t = raw.trim();
-        if (parsed.length === 0 && t !== "" && t !== "[]") rawAnomaly = true;
+        if (parsed.length === 0 && t !== "[]") rawAnomaly = true;
         xrefs.push(...parsed);
       }
       return classifyMatch(g, xrefs, sections, ctx, rawAnomaly);
