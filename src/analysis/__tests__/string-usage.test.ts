@@ -3,8 +3,8 @@ import { selectMatches, isFromCode, classifyMatch, type ClassifyContext, type Ma
 import type { R2String, R2Section, R2Xref } from "../../parsers/r2.js";
 
 const SECTIONS: R2Section[] = [
-  { name: ".text", vaddr: 0x1000, vaddrEnd: 0x2000, exec: true },
-  { name: ".rdata", vaddr: 0x2000, vaddrEnd: 0x3000, exec: false },
+  { name: ".text", vaddr: 0x1000, vaddrEnd: 0x2000, exec: true, layoutKnown: true },
+  { name: ".rdata", vaddr: 0x2000, vaddrEnd: 0x3000, exec: false, layoutKnown: true },
 ];
 const codeXref: R2Xref = { from: 0x1100, type: "STRN", fcnAddr: 0x10a0, fcnName: "main", opcode: "lea rax, str.x" };
 const dataXref: R2Xref = { from: 0x2100, type: "DATA" };

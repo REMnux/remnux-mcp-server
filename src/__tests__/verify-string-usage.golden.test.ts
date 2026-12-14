@@ -36,6 +36,18 @@ const SAMPLES_DIR = "/home/remnux/files/samples";
 const runGolden = !!process.env.R2_GOLDEN_TEST;
 
 const LIVE = "PROBE_LIVE_STRING_REFERENCED_BY_CODE_0001";
+const OBJ_LIVE = "PROBE_OBJ_LIVE_STRING_0001";
+const OBJ_DEAD = "PROBE_OBJ_DEAD_STRING_0001";
+const NET_LIVE = "PROBE_NET_LIVE_STRING_LOADED_BY_LDSTR_0001";
+const NET_DEAD = "PROBE_NET_DEAD_STRING_NO_LDSTR_0001";
+// radare2 6.2.4 applies these objects' relocations correctly, addend included, except for
+// i386 COFF (it drops the DIR32 addend) and arm64 COFF (no reference resolves).
+const OBJECT_KINDS = [
+  { kind: "coff-amd64", resolved: true },
+  { kind: "elf-x86_64", resolved: true },
+  { kind: "coff-i386", resolved: false },
+  { kind: "coff-arm64", resolved: false },
+];
 const DEAD = "PROBE_DEAD_STRING_NO_CODE_XREF_0001";
 
 describe.skipIf(!runGolden)("verify_string_usage golden (real radare2)", () => {
@@ -50,6 +62,18 @@ describe.skipIf(!runGolden)("verify_string_usage golden (real radare2)", () => {
     execSync(`docker exec -i ${CONTAINER} bash -c 'cat > /tmp/probe.c && gcc -O0 -no-pie -o ${SAMPLES_DIR}/probe /tmp/probe.c'`, {
       input: probeC,
     });
+    // An object file in the container's native ELF flavour, plus synthetic COFF and ELF objects
+    // whose string loads are relocations, and a .NET assembly compiled with mcs.
+    execSync(`docker exec ${CONTAINER} gcc -O0 -c -o ${SAMPLES_DIR}/probe.o /tmp/probe.c`);
+    const objects = readFileSync(fileURLToPath(new URL("./fixtures/probe-objects.py", import.meta.url)), "utf-8");
+    execSync(`docker exec -i ${CONTAINER} bash -c 'cat > /tmp/probe-objects.py'`, { input: objects });
+    for (const kind of OBJECT_KINDS.map((k) => k.kind)) {
+      execSync(`docker exec ${CONTAINER} python3 /tmp/probe-objects.py ${SAMPLES_DIR}/probe-${kind}.obj ${kind}`);
+    }
+    const probeCs = readFileSync(fileURLToPath(new URL("./fixtures/probe.cs", import.meta.url)), "utf-8");
+    execSync(`docker exec -i ${CONTAINER} bash -c 'cat > /tmp/probe.cs && mcs -out:${SAMPLES_DIR}/probe_net.exe /tmp/probe.cs'`, {
+      input: probeCs,
+    });
 
     const connector = await createConnector({ mode: "docker", container: CONTAINER });
     deps = {
@@ -59,8 +83,8 @@ describe.skipIf(!runGolden)("verify_string_usage golden (real radare2)", () => {
     };
   });
 
-  async function verify(query: string): Promise<VerifyEnv> {
-    const res = await handleVerifyStringUsage(deps, { file: "probe", query });
+  async function verify(query: string, file = "probe"): Promise<VerifyEnv> {
+    const res = await handleVerifyStringUsage(deps, { file, query });
     return JSON.parse((res.content as Array<{ text: string }>)[0].text) as VerifyEnv;
   }
 
@@ -77,5 +101,43 @@ describe.skipIf(!runGolden)("verify_string_usage golden (real radare2)", () => {
     const env = await verify(DEAD);
     expect(env.data.matches[0].xref_status).toBe("no_code_xrefs_detected");
     expect(env.data.matches[0].note).toContain("This is NOT evidence the string is unused");
+  });
+
+  it("a native object file: the relocated string load is found, the unused string is a negative", async () => {
+    const live = await verify(LIVE, "probe.o");
+    expect(live.data.matches[0].xref_status).toBe("referenced_from_code");
+    const dead = await verify(DEAD, "probe.o");
+    expect(dead.data.matches[0].xref_status).toBe("no_code_xrefs_detected");
+  });
+
+  for (const { kind, resolved } of OBJECT_KINDS) {
+    it(`${kind} object: ${resolved ? "relocations resolve the live string" : "unresolved relocations make it unknown"}`, async () => {
+      const live = await verify(OBJ_LIVE, `probe-${kind}.obj`);
+      const dead = await verify(OBJ_DEAD, `probe-${kind}.obj`);
+      expect(live.data.is_code_file).toBe(true);
+      if (resolved) {
+        expect(live.data.matches[0].xref_status).toBe("referenced_from_code");
+        expect(dead.data.matches[0].xref_status).toBe("no_code_xrefs_detected");
+      } else {
+        expect(live.data.matches[0].xref_status).toBe("unknown");
+        expect(dead.data.matches[0].xref_status).toBe("unknown");
+      }
+    });
+  }
+
+  it(".NET: the ldstr'd string names its method, the unloaded constant is a negative", async () => {
+    const live = await verify(NET_LIVE, "probe_net.exe");
+    expect(live.data.matches[0].xref_status).toBe("referenced_from_code");
+    expect(JSON.stringify(live.data.matches[0])).toContain("Probe::Main");
+    const dead = await verify(NET_DEAD, "probe_net.exe");
+    expect(dead.data.matches[0].xref_status).toBe("no_code_xrefs_detected");
+  });
+
+  it(".NET: a nested class's method is named Outer/Inner, and an escaped literal still matches", async () => {
+    const nested = await verify("PROBE_NET_NESTED_STRING_0001", "probe_net.exe");
+    expect(nested.data.matches[0].xref_status).toBe("referenced_from_code");
+    expect(JSON.stringify(nested.data.matches[0])).toContain("Probe/Inner::Run");
+    const special = await verify("PROBE_NET_SPECIAL_", "probe_net.exe");
+    expect(special.data.matches[0].xref_status).toBe("referenced_from_code");
   });
 });

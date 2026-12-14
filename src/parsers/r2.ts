@@ -32,6 +32,12 @@ export interface R2Section {
   vaddrEnd: number;
   /** True when the section is executable (perm contains 'x'). */
   exec: boolean;
+  /**
+   * Whether radare2 reported both a permission string and a size. Without either, `exec` or
+   * the extent is a guess, so a caller must not turn "no xref from an executable section"
+   * into a negative.
+   */
+  layoutKnown: boolean;
 }
 
 export interface R2Function {
@@ -50,6 +56,29 @@ export interface R2Xref {
   /** Containing function name, when present. */
   fcnName?: string;
   opcode?: string;
+}
+
+/**
+ * Whether radare2's output is a complete JSON array. Output that was cut short (the connector
+ * appends a truncation marker) or replaced by an error parses to nothing, and an empty string
+ * list from such output must not be read as "the file has no such string".
+ */
+export function isJsonArray(json: string): boolean {
+  try {
+    return Array.isArray(JSON.parse(json));
+  } catch {
+    return false;
+  }
+}
+
+/** How many entries a JSON array holds, or undefined when the text is not one. */
+export function jsonArrayLength(json: string): number | undefined {
+  try {
+    const data = JSON.parse(json);
+    return Array.isArray(data) ? data.length : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function asArray(json: string): unknown[] {
@@ -95,6 +124,7 @@ export function parseR2Sections(json: string): R2Section[] {
       vaddr,
       vaddrEnd: vaddr + vsize,
       exec: perm.includes("x"),
+      layoutKnown: typeof r.perm === "string" && num(r.vsize) !== undefined,
     });
   }
   return out;
@@ -115,13 +145,29 @@ export function parseR2Functions(json: string): R2Function[] {
 
 /** Parse `axtj` cross-reference output for one address. */
 export function parseR2Xrefs(json: string): R2Xref[] {
-  const out: R2Xref[] = [];
+  return parseR2XrefsCounted(json).xrefs;
+}
+
+/**
+ * Parse axtj output and count the entries that could not be read (not an object, or no
+ * numeric `from`). A dropped entry may have been the code reference, so a caller must not
+ * turn "no code xref among the parsed entries" into a negative when `dropped > 0`.
+ */
+export function parseR2XrefsCounted(json: string): { xrefs: R2Xref[]; dropped: number } {
+  const xrefs: R2Xref[] = [];
+  let dropped = 0;
   for (const e of asArray(json)) {
-    if (!e || typeof e !== "object") continue;
+    if (!e || typeof e !== "object") {
+      dropped++;
+      continue;
+    }
     const r = e as Record<string, unknown>;
     const from = num(r.from);
-    if (from === undefined) continue;
-    out.push({
+    if (from === undefined) {
+      dropped++;
+      continue;
+    }
+    xrefs.push({
       from,
       type: typeof r.type === "string" ? r.type : "",
       fcnAddr: num(r.fcn_addr),
@@ -129,7 +175,7 @@ export function parseR2Xrefs(json: string): R2Xref[] {
       opcode: typeof r.opcode === "string" ? r.opcode : undefined,
     });
   }
-  return out;
+  return { xrefs, dropped };
 }
 
 /** Extract the radare2 version string from `?V` output (first matching line). */

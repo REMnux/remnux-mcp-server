@@ -6,8 +6,7 @@ import {
   parseR2Xrefs,
   parseR2Version,
   splitMarkedR2Output,
-  R2_MARKERS,
-} from "../r2.js";
+  R2_MARKERS, isJsonArray } from "../r2.js";
 
 describe("parseR2Strings (izj/izzj)", () => {
   it("extracts value, vaddr, section", () => {
@@ -34,8 +33,23 @@ describe("parseR2Sections (iSj)", () => {
       { name: ".rdata", vaddr: 0x2000, vsize: 0x100, perm: "-r--" },
     ]);
     const out = parseR2Sections(json);
-    expect(out[0]).toEqual({ name: ".text", vaddr: 0x1000, vaddrEnd: 0x1200, exec: true });
+    expect(out[0]).toEqual({ name: ".text", vaddr: 0x1000, vaddrEnd: 0x1200, exec: true, layoutKnown: true });
     expect(out[1].exec).toBe(false);
+  });
+
+  it("marks a section without a permission string as layoutKnown: false", () => {
+    const out = parseR2Sections(JSON.stringify([{ name: ".text", vaddr: 0x1000, vsize: 0x200 }]));
+    expect(out[0]).toMatchObject({ exec: false, layoutKnown: false });
+  });
+});
+
+describe("isJsonArray", () => {
+  it("accepts a complete array and rejects truncated or non-array output", () => {
+    expect(isJsonArray("[]")).toBe(true);
+    expect(isJsonArray('[{"a":1}]')).toBe(true);
+    expect(isJsonArray('[{"a":1}\n\n[OUTPUT TRUNCATED - exceeded 10MB limit]')).toBe(false);
+    expect(isJsonArray('{"a":1}')).toBe(false);
+    expect(isJsonArray("")).toBe(false);
   });
 });
 

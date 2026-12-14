@@ -281,7 +281,9 @@ export async function createServer(config: ServerConfig) {
     "verify_string_usage",
     "Check whether a string embedded in a binary is actually referenced by code, or is a vestigial artifact " +
     "(e.g. a wallet address or C2 host sitting in .rdata). Uses radare2 to locate the string and find code " +
-    "cross-references to it. Returns a per-match `xref_status`: `referenced_from_code` (an instruction references " +
+    "cross-references to it, applying relocations in object files (COFF .obj, ELF .o/.ko). For a .NET assembly " +
+    "it searches ILSpy's IL for ldstr instructions that load the string and names the methods. Returns a " +
+    "per-match `xref_status`: `referenced_from_code` (an instruction references " +
     "it) / `no_code_xrefs_detected` (a COMPLETE-analysis null — NOT proof it is unused; the reference may be " +
     "computed, indirect, or in code the analyzer missed) / `data_only` (non-code file) / `unknown` (analysis " +
     "incomplete: packed, timed out, or version drift — never a negative). A static check: never concludes a " +

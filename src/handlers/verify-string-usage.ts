@@ -11,16 +11,19 @@ import {
   parseR2Strings,
   parseR2Sections,
   parseR2Functions,
-  parseR2Xrefs,
+  parseR2XrefsCounted,
+  isJsonArray,
+  jsonArrayLength,
   splitMarkedR2Output,
   R2_MARKERS,
   type R2Xref,
 } from "../parsers/r2.js";
-import { selectMatches, classifyMatch, type ClassifyContext } from "../analysis/string-usage.js";
+import { selectMatches, classifyMatch, type ClassifyContext, type MatchGroup } from "../analysis/string-usage.js";
+import { IL_LDSTR_SCRIPT, ilFilterFragment, parseIlLdstr, type IlScan } from "../analysis/il-string-refs.js";
 
 const BASIS =
   "Static string enumeration (radare2 izj) plus code cross-reference analysis (aa; aar; axt, with ESIL emulation " +
-  "(aae) added for non-x86 code). 'referenced_from_code' " +
+  "(aae) added for non-x86 code, and relocations applied for object files). 'referenced_from_code' " +
   "means an instruction references the string; 'no_code_xrefs_detected' is a complete-analysis null result and is " +
   "NOT proof the string is unused; 'unknown' means analysis was incomplete/unreliable (packed, timed out, version " +
   "drift) and is never a negative. This is a static check — confirm runtime behavior dynamically.";
@@ -53,15 +56,160 @@ export function needsEmulation(arch: string | undefined): boolean {
   return arch !== "x86";
 }
 
-/** radare2's arch for the file (`iIj`), or undefined when it cannot be read. */
-async function readR2Arch(connector: HandlerDeps["connector"], filePath: string): Promise<string | undefined> {
+/** What radare2 reports about the file (`iIj`); fields are undefined when unreadable. */
+export interface R2BinInfo {
+  arch?: string;
+  bits?: number;
+  bintype?: string;
+  /** radare2's own verdict that the file holds code (true for PE, ELF, COFF; absent for raw data). */
+  havecode?: boolean;
+  /** For an ELF, the header's e_type from `ihj`: 1 relocatable (object), 2 executable, 3 shared. */
+  elfType?: number;
+}
+
+async function readR2Info(connector: HandlerDeps["connector"], filePath: string): Promise<R2BinInfo> {
   try {
     const r = await connector.execute(["r2", ...R2_FLAGS, "-c", "iIj", filePath], { timeout: 30000 });
-    const arch = (JSON.parse(r.stdout || "") as { arch?: unknown }).arch;
-    return typeof arch === "string" && arch !== "" ? arch : undefined;
+    const d = JSON.parse(r.stdout || "") as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+    const info: R2BinInfo = {
+      arch: str(d.arch),
+      bits: typeof d.bits === "number" ? d.bits : undefined,
+      bintype: str(d.bintype),
+      havecode: d.havecode === true ? true : undefined,
+    };
+    if (info.bintype === "elf") info.elfType = await readElfType(connector, filePath);
+    return info;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The ELF header's e_type, as radare2's `ihj` lists it (an entry named "Type"). This tells an
+ * object file from an executable whatever `file` printed; iIj does not report it.
+ */
+async function readElfType(connector: HandlerDeps["connector"], filePath: string): Promise<number | undefined> {
+  try {
+    const r = await connector.execute(["r2", ...R2_FLAGS, "-c", "ihj", filePath], { timeout: 30000 });
+    const rows = JSON.parse(r.stdout || "") as unknown;
+    if (!Array.isArray(rows)) return undefined;
+    const row = rows.find((x) => x && typeof x === "object" && (x as { name?: unknown }).name === "Type") as
+      | { value?: unknown }
+      | undefined;
+    return typeof row?.value === "number" ? row.value : undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether the file is a .NET assembly. radare2 reports managed code as arch `cil`; `file`
+ * says "Mono/.Net assembly". Either is enough, since radare2's verdict on the IL is the thing
+ * this routes around.
+ */
+export function isManagedAssembly(info: R2BinInfo, fileType: string): boolean {
+  return info.arch === "cil" || /Mono\/\.Net assembly/i.test(fileType);
+}
+
+/**
+ * Whether the file is an object file (COFF `.obj`, such as a Beacon Object File, or an ELF
+ * `.o`/`.ko`). Its code refers to strings through relocations, which radare2 resolves only
+ * with `bin.relocs.apply=true`: without it, `axt` found no reference to a string the code
+ * loads in both an x86-64 COFF object and an arm64 ELF object.
+ */
+export function isObjectFile(info: R2BinInfo, fileType: string): boolean {
+  if (info.bintype === "elf" && info.elfType !== undefined) return info.elfType === 1;
+  return info.bintype === "coff" || /COFF object file|\bELF\b.*\brelocatable\b/i.test(fileType);
+}
+
+/**
+ * Object-file formats for which radare2 6.2.4 was shown to apply relocations correctly: each
+ * of two strings in one section, the second at a non-zero offset, resolved to the right
+ * string. Not listed, so not analyzed: arm64 COFF (no reference resolved at all) and i386
+ * COFF, where radare2 drops the DIR32 addend and points every reference at the section start,
+ * which would credit the wrong string and miss the right one.
+ */
+const RELOCS_RESOLVED = new Set(["coff/x86/64", "elf/arm/64", "elf/x86/64"]);
+
+export function objectRelocsResolved(info: R2BinInfo): boolean {
+  return RELOCS_RESOLVED.has(`${info.bintype}/${info.arch}/${info.bits}`);
+}
+
+const MANAGED_BASIS =
+  "For a .NET assembly, ILSpy's IL (ilspycmd --ilcode) is searched for ldstr instructions that load the string. " +
+  "radare2 cannot answer this for IL, which loads strings by metadata token rather than by address. " +
+  "'referenced_from_code' names each method that loads the string; xref_sources[].from is the IL offset " +
+  "within that method.";
+
+const NOTE_MANAGED_NO_LDSTR =
+  "No method's IL loads this exact string with ldstr (ilspycmd --ilcode). This is NOT evidence the string is " +
+  "unused. Type, method, and field names, attribute values, and resources are not loaded by ldstr, and an " +
+  "obfuscator can decrypt strings at runtime so the plain text never appears in IL. Confirm with a decompiled " +
+  "view (ilspycmd) or dynamic analysis.";
+
+/** verify_string_usage for a .NET assembly: ldstr instructions in ILSpy's IL. */
+async function verifyManaged(
+  deps: HandlerDeps,
+  args: VerifyStringUsageArgs,
+  filePath: string,
+  fileType: string,
+  groups: MatchGroup[],
+  matchesTruncated: boolean,
+  obscured: boolean,
+  startTime: number,
+) {
+  let scan: IlScan | undefined;
+  let exitCode: number | undefined;
+  let truncatedOutput = false;
+  try {
+    const r = await deps.connector.execute(
+      ["bash", "-c", IL_LDSTR_SCRIPT, "verify_string_usage", filePath, ilFilterFragment(args.query)],
+      { timeout: 180000 },
+    );
+    exitCode = r.exitCode;
+    truncatedOutput = (r.stdout || "").includes("[OUTPUT TRUNCATED");
+    scan = parseIlLdstr(r.stdout || "");
+  } catch {
+    /* timeout -> unknown below */
+  }
+  const ilspyMissing = exitCode === 127;
+  // A method body ILSpy could not read, or an ldstr whose #US token it could not resolve, may
+  // be exactly where the string is loaded, so either one leaves the scan incomplete.
+  const complete =
+    !!scan && exitCode === 0 && scan.complete && scan.methodCount > 0 && !truncatedOutput &&
+    scan.unreadableBodies === 0 && scan.unresolvedLdstr === 0;
+  const ctx: ClassifyContext = { isCodeFile: true, fileType, schemaKnown: !!scan?.complete, analysisComplete: complete, obscured };
+  const matches = groups.map((g) => {
+    const xrefs: R2Xref[] = (scan?.refs ?? [])
+      .filter((ref) => ref.value === g.value)
+      .map((ref) => ({ from: ref.ilOffset, type: "ldstr", fcnName: ref.method || undefined, opcode: ref.instruction }));
+    const m = classifyMatch(g, xrefs, [], ctx);
+    if (m.xref_status === "no_code_xrefs_detected") m.note = NOTE_MANAGED_NO_LDSTR;
+    return m;
+  });
+  return formatResponse(
+    "verify_string_usage",
+    {
+      file: args.file, query: args.query, file_type: fileType, is_code_file: true, engine: "ilspycmd",
+      managed_assembly: true, packer_detected: obscured, analysis_complete: complete,
+      ...(scan ? { methods_scanned: scan.methodCount } : { timed_out: true }),
+      ...(scan?.unreadableBodies ? { unreadable_method_bodies: scan.unreadableBodies } : {}),
+      ...(scan?.unresolvedLdstr ? { unresolved_ldstr: scan.unresolvedLdstr } : {}),
+      ...(ilspyMissing
+        ? { note: "ilspycmd is unavailable on this system, so the IL could not be searched. Status is UNKNOWN, not a 'no xref' result." }
+        : scan?.complete && scan.methodCount === 0 && exitCode === 0
+          ? {
+              note:
+                "ILSpy printed no methods for this assembly, so there was no IL to search. The assembly may hold only " +
+                "metadata and resources (monodis --method lists its method table), or ILSpy could not read it. " +
+                "Status is UNKNOWN, not a 'no xref' result.",
+            }
+          : {}),
+      basis: MANAGED_BASIS, match_count: groups.length, matches_truncated: matchesTruncated, matches,
+    },
+    startTime,
+  );
 }
 
 export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStringUsageArgs) {
@@ -94,7 +242,9 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
 
     let fileType = "";
     try {
-      const r = await connector.execute(["file", filePath], { timeout: 30000 });
+      // -b omits the path, so the sample's name cannot add words such as "executable" or
+      // "relocatable" to the type the checks below read.
+      const r = await connector.execute(["file", "-b", filePath], { timeout: 30000 });
       fileType = r.stdout?.trim() ?? "";
     } catch (error) {
       const mapped = toREMnuxError(error, config.mode);
@@ -106,14 +256,17 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     // unknown type as code-capable so the r2 xref pass runs and the
     // schemaKnown/analysisComplete gating downgrades to UNKNOWN if analysis is degraded.
     const fileTypeKnown = fileType.trim() !== "";
-    const isCodeFile = fileTypeKnown
-      ? /\bPE32\+?\b|\bELF\b|Mach-O|MS Windows|executable/i.test(fileType)
+    const fileSaysCode = fileTypeKnown
+      ? /\bPE32\+?\b|\bELF\b|Mach-O|MS Windows|executable|COFF object file/i.test(fileType)
       : true;
 
     // Pass 1 — enumerate strings (cheap, no analysis). Try izj (mapped sections),
     // fall back to izzj (whole file). r2 absence is detected here.
     let r2Available = true;
     let strings = parseR2Strings("");
+    // Set when the string list the answer rests on was not a complete JSON array (cut short by
+    // the connector's output cap, or an error), so "not found" would be unfounded.
+    let stringScanFailed = false;
     try {
       const r = await connector.execute([...["r2"], ...R2_FLAGS, "-c", "izj", filePath], { timeout: 30000 });
       if (r.exitCode === 127 || /not found|No such file/i.test(r.stderr || "")) {
@@ -123,6 +276,7 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
         if (strings.length === 0) {
           const rz = await connector.execute([...["r2"], ...R2_FLAGS, "-c", "izzj", filePath], { timeout: 30000 });
           strings = parseR2Strings(rz.stdout || "");
+          stringScanFailed = rz.exitCode !== 0 || !isJsonArray((rz.stdout || "").trim());
         }
       }
     } catch {
@@ -142,7 +296,26 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     }
 
     const maxMatches = args.max_matches ?? 50;
-    const { groups, truncated } = selectMatches(strings, args.query, maxMatches);
+    const info = await readR2Info(connector, filePath);
+    const managed = isManagedAssembly(info, fileType);
+    // radare2 parsing the file as code also counts, so a format that `file` does not recognize
+    // is not dismissed as data.
+    const isCodeFile = fileSaysCode || info.havecode === true || managed;
+    let { groups, truncated } = selectMatches(strings, args.query, maxMatches);
+    // In a .NET assembly izj lists the #US heap (the strings ldstr loads) but not the metadata
+    // heaps, where a constant or attribute value lives, so a string the file does contain would
+    // be reported as absent. The IL check matches by value, not address, so a whole-file izzj
+    // match serves it as well.
+    if (groups.length === 0 && managed) {
+      try {
+        const rz = await connector.execute([...["r2"], ...R2_FLAGS, "-c", "izzj", filePath], { timeout: 30000 });
+        const out = (rz.stdout || "").trim();
+        stringScanFailed = rz.exitCode !== 0 || !isJsonArray(out);
+        ({ groups, truncated } = selectMatches(parseR2Strings(out), args.query, maxMatches));
+      } catch {
+        stringScanFailed = true;
+      }
+    }
 
     if (groups.length === 0) {
       return formatResponse(
@@ -150,7 +323,10 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
         {
           file: args.file, query: args.query, file_type: fileType, is_code_file: isCodeFile, engine: "radare2", basis: BASIS,
           match_count: 0, matches: [],
-          note: "The query was not found among this file's strings (radare2 izj/izzj). It is not embedded as a contiguous string — it could still be built at runtime or stored encoded/obfuscated.",
+          ...(stringScanFailed ? { string_scan_complete: false } : {}),
+          note: stringScanFailed
+            ? "The query was not among the strings radare2 listed (izj), and the whole-file scan (izzj) did not complete, so whether the file contains it is unknown."
+            : "The query was not found among this file's strings (radare2 izj/izzj). It is not embedded as a contiguous string — it could still be built at runtime or stored encoded/obfuscated.",
         },
         startTime,
       );
@@ -188,10 +364,36 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     }
     const matchesTruncated = truncated || groupsToClassify.length < groups.length;
 
+    if (managed) {
+      return verifyManaged(deps, args, filePath, fileType, groupsToClassify, matchesTruncated, obscured, startTime);
+    }
+    const objectFile = isObjectFile(info, fileType);
+    // An ELF whose header type could not be read might be an object file whose relocations
+    // were not applied, so it gives no negative either.
+    const relocsResolved = objectFile ? objectRelocsResolved(info) : !(info.bintype === "elf" && info.elfType === undefined);
+    // An object file whose relocations radare2 does not apply correctly yields wrong positives
+    // as well as missing ones, so it is not analyzed: every match is unknown.
+    if (objectFile && !relocsResolved) {
+      const ctx: ClassifyContext = { isCodeFile: true, fileType, schemaKnown: false, analysisComplete: false, obscured };
+      return formatResponse(
+        "verify_string_usage",
+        {
+          file: args.file, query: args.query, file_type: fileType, is_code_file: true, engine: "radare2",
+          packer_detected: obscured, analysis_complete: false, object_file: true, relocations_resolved: false,
+          note:
+            `radare2 does not apply relocations correctly in ${info.bintype ?? "this"} object files for ${info.arch ?? "this"}` +
+            `${info.bits ? `/${info.bits}` : ""} code, so its cross-references could credit the wrong string. Every match is ` +
+            "reported as unknown. Check the relocation table (r2 -c irj) for entries that target the string's section.",
+          basis: BASIS, match_count: groupsToClassify.length, matches_truncated: matchesTruncated,
+          matches: groupsToClassify.map((g) => classifyMatch(g, [], [], ctx)),
+        },
+        startTime,
+      );
+    }
+
     // Pass 2 — one analyzed session: version, sections, functions, per-vaddr xrefs.
     const deep = args.depth === "deep";
-    const arch = deep ? undefined : await readR2Arch(connector, filePath);
-    const analysisCmd = deep ? "aaa" : needsEmulation(arch) ? "aa; aar; aae" : "aa; aar";
+    const analysisCmd = deep ? "aaa" : needsEmulation(info.arch) ? "aa; aar; aae" : "aa; aar";
     const parts = ["?V", analysisCmd, `?e ${R2_MARKERS.sections}`, "iSj", `?e ${R2_MARKERS.functions}`, "aflj"];
     for (const v of queried) {
       const h = "0x" + v.toString(16);
@@ -203,8 +405,9 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     // can make it) means the output may stop before some xref blocks, so no negative is allowed.
     let exitOk = false;
     try {
+      const relocFlags = objectFile ? ["-e", "bin.relocs.apply=true"] : [];
       const r = await connector.execute(
-        [...["r2"], ...R2_FLAGS, "-e", `anal.timeout=${soft}`, "-c", parts.join("; "), filePath],
+        [...["r2"], ...R2_FLAGS, ...relocFlags, "-e", `anal.timeout=${soft}`, "-c", parts.join("; "), filePath],
         { timeout: deep ? 120000 : 45000 },
       );
       exitOk = r.exitCode === 0;
@@ -228,10 +431,19 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
     const ctx: ClassifyContext = {
       isCodeFile: true,
       fileType,
-      schemaKnown: !!split.version,
+      // Section data that is not a JSON array, an entry the parser had to drop (no address), or
+      // a section without a permission string or a size leaves "is this xref from code?"
+      // unanswerable.
+      schemaKnown:
+        !!split.version &&
+        jsonArrayLength(split.sectionsJson) === sections.length &&
+        sections.every((sec) => sec.layoutKnown),
       // Every queried address must have its axtj block: a block that is missing or empty means
       // the output stopped early, so the run as a whole does not count as complete.
+      // An object file whose relocations radare2 does not apply can lack an xref only because
+      // the reference sits in an unapplied relocation.
       analysisComplete:
+        relocsResolved &&
         exitOk &&
         !split.truncated &&
         functions.length > 0 &&
@@ -250,9 +462,11 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
           rawAnomaly = true;
           continue;
         }
-        const parsed = parseR2Xrefs(raw);
+        const { xrefs: parsed, dropped } = parseR2XrefsCounted(raw);
         const t = raw.trim();
-        if (parsed.length === 0 && t !== "[]") rawAnomaly = true;
+        // An unreadable entry, or output that is not "[]" yet parsed to nothing, may have been
+        // the code reference, so a missing one is unknown rather than a negative.
+        if (dropped > 0 || (parsed.length === 0 && t !== "[]")) rawAnomaly = true;
         xrefs.push(...parsed);
       }
       return classifyMatch(g, xrefs, sections, ctx, rawAnomaly);
@@ -263,6 +477,7 @@ export async function handleVerifyStringUsage(deps: HandlerDeps, args: VerifyStr
       {
         file: args.file, query: args.query, file_type: fileType, is_code_file: true, engine: "radare2",
         r2_version: split.version, packer_detected: obscured, analysis_complete: ctx.analysisComplete,
+        ...(objectFile ? { object_file: true, relocations_resolved: true } : {}),
         basis: BASIS, match_count: groupsToClassify.length, matches_truncated: matchesTruncated, matches,
       },
       startTime,
