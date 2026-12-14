@@ -32,7 +32,7 @@ importers:
         version: 5.3.0
       ioc-extractor:
         specifier: ^8.2.0
-        version: 8.2.0
+        version: 8.2.1
       ssh2:
         specifier: ^1.15.0
         version: 1.17.0
@@ -1150,8 +1150,8 @@ packages:
   inherits@2.0.4:
     resolution: {integrity: sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==}
 
-  ioc-extractor@8.2.0:
-    resolution: {integrity: sha512-ueEQGpKxJMY6jBj7duk0R8X3/r9+jU4aJ2uuIfiwmlbF2tS7RdRM+SAXEPwM2XiOvGBiGh+XnCTrWwIs5JyxtQ==}
+  ioc-extractor@8.2.1:
+    resolution: {integrity: sha512-XDjTVcPBe3j7MEuJepDcuCkDj3wnwF7zOA5C35TGolhXJmw6T7cIh9AdU8hs9DmK1SYho0ppb8tG0Yup2hoy4g==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -2796,7 +2796,7 @@ snapshots:
 
   inherits@2.0.4: {}
 
-  ioc-extractor@8.2.0:
+  ioc-extractor@8.2.1:
     dependencies:
       get-stdin: 10.0.0
       punycode.js: 2.3.1
