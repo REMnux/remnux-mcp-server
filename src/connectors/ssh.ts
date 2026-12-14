@@ -1,5 +1,7 @@
 import { Client } from "ssh2";
+import { StringDecoder } from "string_decoder";
 import type { Connector, ExecOptions, ExecResult } from "./index.js";
+import { truncateOutput } from "./truncate-output.js";
 
 // Output size limit (10MB)
 const MAX_OUTPUT_SIZE = 10 * 1024 * 1024;
@@ -120,12 +122,15 @@ export class SSHConnector implements Connector {
         let stdout = "";
         let stderr = "";
         let outputTruncated = false;
+        // One decoder per stream, so a multi-byte UTF-8 character split across two chunks decodes whole.
+        const outDec = new StringDecoder("utf8");
+        const errDec = new StringDecoder("utf8");
 
         stream.on("data", (data: Buffer) => {
           if (stdout.length < MAX_OUTPUT_SIZE) {
-            stdout += data.toString();
+            stdout += outDec.write(data);
             if (stdout.length >= MAX_OUTPUT_SIZE) {
-              stdout = stdout.slice(0, MAX_OUTPUT_SIZE);
+              stdout = truncateOutput(stdout, MAX_OUTPUT_SIZE);
               outputTruncated = true;
             }
           }
@@ -133,9 +138,9 @@ export class SSHConnector implements Connector {
 
         stream.stderr.on("data", (data: Buffer) => {
           if (stderr.length < MAX_OUTPUT_SIZE) {
-            stderr += data.toString();
+            stderr += errDec.write(data);
             if (stderr.length >= MAX_OUTPUT_SIZE) {
-              stderr = stderr.slice(0, MAX_OUTPUT_SIZE);
+              stderr = truncateOutput(stderr, MAX_OUTPUT_SIZE);
               outputTruncated = true;
             }
           }
@@ -144,6 +149,8 @@ export class SSHConnector implements Connector {
         stream.on("close", (code: number) => {
           if (timedOut) return;
           clearTimeout(timer);
+          if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
+          if (stderr.length < MAX_OUTPUT_SIZE) stderr += errDec.end();
 
           let finalStdout = stdout.trim();
           if (outputTruncated) {
@@ -196,12 +203,15 @@ export class SSHConnector implements Connector {
         let stdout = "";
         let stderr = "";
         let outputTruncated = false;
+        // One decoder per stream, so a multi-byte UTF-8 character split across two chunks decodes whole.
+        const outDec = new StringDecoder("utf8");
+        const errDec = new StringDecoder("utf8");
 
         stream.on("data", (data: Buffer) => {
           if (stdout.length < MAX_OUTPUT_SIZE) {
-            stdout += data.toString();
+            stdout += outDec.write(data);
             if (stdout.length >= MAX_OUTPUT_SIZE) {
-              stdout = stdout.slice(0, MAX_OUTPUT_SIZE);
+              stdout = truncateOutput(stdout, MAX_OUTPUT_SIZE);
               outputTruncated = true;
             }
           }
@@ -209,9 +219,9 @@ export class SSHConnector implements Connector {
 
         stream.stderr.on("data", (data: Buffer) => {
           if (stderr.length < MAX_OUTPUT_SIZE) {
-            stderr += data.toString();
+            stderr += errDec.write(data);
             if (stderr.length >= MAX_OUTPUT_SIZE) {
-              stderr = stderr.slice(0, MAX_OUTPUT_SIZE);
+              stderr = truncateOutput(stderr, MAX_OUTPUT_SIZE);
               outputTruncated = true;
             }
           }
@@ -220,6 +230,8 @@ export class SSHConnector implements Connector {
         stream.on("close", (code: number) => {
           if (timedOut) return;
           clearTimeout(timer);
+          if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
+          if (stderr.length < MAX_OUTPUT_SIZE) stderr += errDec.end();
 
           let finalStdout = stdout.trim();
           if (outputTruncated) {

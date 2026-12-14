@@ -1,9 +1,23 @@
 import { spawn } from "child_process";
 import { copyFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
+import { constants } from "os";
+import { StringDecoder } from "string_decoder";
 import type { Connector, ExecOptions, ExecResult } from "./index.js";
+import { truncateOutput } from "./truncate-output.js";
 
 // Output size limit (10MB)
 const MAX_OUTPUT_SIZE = 10 * 1024 * 1024;
+
+/**
+ * The exit code to report for a finished child. Node reports a null code when a signal ended
+ * the process, and treating that as 0 would report a killed tool as a success. A signal maps
+ * to 128 + its number, the status a shell reports and `docker exec` returns (137 for SIGKILL).
+ */
+export function localExitCode(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code;
+  if (signal) return 128 + (constants.signals[signal] ?? 0);
+  return 1;
+}
 
 // Allowed environment variables for tool execution
 // Only pass essential vars to prevent leaking sensitive data
@@ -57,6 +71,9 @@ export class LocalConnector implements Connector {
       let stdout = "";
       let stderr = "";
       let outputTruncated = false;
+      // One decoder per stream, so a multi-byte UTF-8 character split across two chunks decodes whole.
+      const outDec = new StringDecoder("utf8");
+      const errDec = new StringDecoder("utf8");
 
       const proc = spawn(cmd, args, {
         cwd: options.cwd,
@@ -72,9 +89,9 @@ export class LocalConnector implements Connector {
 
       proc.stdout.on("data", (data: Buffer) => {
         if (stdout.length < MAX_OUTPUT_SIZE) {
-          stdout += data.toString();
+          stdout += outDec.write(data);
           if (stdout.length >= MAX_OUTPUT_SIZE) {
-            stdout = stdout.slice(0, MAX_OUTPUT_SIZE);
+            stdout = truncateOutput(stdout, MAX_OUTPUT_SIZE);
             outputTruncated = true;
           }
         }
@@ -82,9 +99,9 @@ export class LocalConnector implements Connector {
 
       proc.stderr.on("data", (data: Buffer) => {
         if (stderr.length < MAX_OUTPUT_SIZE) {
-          stderr += data.toString();
+          stderr += errDec.write(data);
           if (stderr.length >= MAX_OUTPUT_SIZE) {
-            stderr = stderr.slice(0, MAX_OUTPUT_SIZE);
+            stderr = truncateOutput(stderr, MAX_OUTPUT_SIZE);
             outputTruncated = true;
           }
         }
@@ -95,9 +112,11 @@ export class LocalConnector implements Connector {
         reject(err);
       });
 
-      proc.on("close", (code) => {
+      proc.on("close", (code, signal) => {
         if (timedOut) return;
         clearTimeout(timer);
+        if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
+        if (stderr.length < MAX_OUTPUT_SIZE) stderr += errDec.end();
 
         let finalStdout = stdout.trim();
         if (outputTruncated) {
@@ -107,7 +126,7 @@ export class LocalConnector implements Connector {
         resolve({
           stdout: finalStdout,
           stderr: stderr.trim(),
-          exitCode: code ?? 0,
+          exitCode: localExitCode(code, signal),
         });
       });
     });

@@ -1,8 +1,10 @@
 import Docker from "dockerode";
+import { StringDecoder } from "string_decoder";
 import { writeFileSync, unlinkSync, mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join, basename } from "path";
 import type { Connector, ExecOptions, ExecResult } from "./index.js";
+import { truncateOutput } from "./truncate-output.js";
 import { resolveExecutable } from "./resolve-executable.js";
 
 // Output size limit (10MB)
@@ -259,6 +261,10 @@ export class DockerConnector implements Connector {
         // Each frame has an 8-byte header: [type(1)][0][0][0][size(4 bytes BE)]
         // type: 1 = stdout, 2 = stderr
         let buffer = Buffer.alloc(0);
+        // One decoder per stream: a frame boundary can fall inside a multi-byte UTF-8 character,
+        // so decoding each frame on its own would corrupt it.
+        const outDec = new StringDecoder("utf8");
+        const errDec = new StringDecoder("utf8");
 
         const processBuffer = () => {
           // Need at least 8 bytes for the header
@@ -271,7 +277,8 @@ export class DockerConnector implements Connector {
               break;
             }
 
-            const payload = buffer.slice(8, 8 + payloadSize).toString("utf8");
+            const raw = buffer.slice(8, 8 + payloadSize);
+            const payload = streamType === 2 ? errDec.write(raw) : streamType === 1 ? outDec.write(raw) : "";
             buffer = buffer.slice(8 + payloadSize);
 
             if (streamType === 1) {
@@ -279,7 +286,7 @@ export class DockerConnector implements Connector {
               if (stdout.length < MAX_OUTPUT_SIZE) {
                 stdout += payload;
                 if (stdout.length >= MAX_OUTPUT_SIZE) {
-                  stdout = stdout.slice(0, MAX_OUTPUT_SIZE);
+                  stdout = truncateOutput(stdout, MAX_OUTPUT_SIZE);
                   outputTruncated = true;
                 }
               }
@@ -288,7 +295,7 @@ export class DockerConnector implements Connector {
               if (stderr.length < MAX_OUTPUT_SIZE) {
                 stderr += payload;
                 if (stderr.length >= MAX_OUTPUT_SIZE) {
-                  stderr = stderr.slice(0, MAX_OUTPUT_SIZE);
+                  stderr = truncateOutput(stderr, MAX_OUTPUT_SIZE);
                   outputTruncated = true;
                 }
               }
@@ -307,13 +314,15 @@ export class DockerConnector implements Connector {
 
           // Process any remaining data
           processBuffer();
+          if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
+          if (stderr.length < MAX_OUTPUT_SIZE) stderr += errDec.end();
 
           // If demuxing didn't work (no headers), treat all data as stdout
           // This handles the case where TTY is attached or raw mode is used
           if (stdout === "" && stderr === "" && buffer.length > 0) {
             stdout = buffer.toString("utf8");
             if (stdout.length > MAX_OUTPUT_SIZE) {
-              stdout = stdout.slice(0, MAX_OUTPUT_SIZE);
+              stdout = truncateOutput(stdout, MAX_OUTPUT_SIZE);
               outputTruncated = true;
             }
           }
