@@ -54,6 +54,13 @@ describeOrSkip("SSH connector smoke test", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  it("closes stdin, so a command that reads it returns", async () => {
+    const direct = await connector.execute(["cat"], { timeout: 5000 });
+    expect(direct.exitCode).toBe(0);
+    const shell = await connector.executeShell("cat", { timeout: 5000 });
+    expect(shell.exitCode).toBe(0);
+  });
+
   it("handles timeout on long-running command", async () => {
     await expect(
       connector.execute(["sleep", "10"], { timeout: 1000 }),

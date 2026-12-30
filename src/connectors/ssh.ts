@@ -119,6 +119,10 @@ export class SSHConnector implements Connector {
           return reject(err);
         }
 
+        // Close the command's stdin, as the Docker and local connectors do. Otherwise a tool
+        // that prompts for input waits until its timeout.
+        stream.end();
+
         let stdout = "";
         let stderr = "";
         let outputTruncated = false;
@@ -199,6 +203,9 @@ export class SSHConnector implements Connector {
           clearTimeout(timer);
           return reject(err);
         }
+
+        // Close the command's stdin, for the same reason as in execute().
+        stream.end();
 
         let stdout = "";
         let stderr = "";
