@@ -13,6 +13,7 @@ import type { Finding } from "../parsers/types.js";
 import { formatResponse, formatError } from "../response.js";
 import { REMnuxError } from "../errors/remnux-error.js";
 import { toREMnuxError } from "../errors/error-mapper.js";
+import { CONNECTION_LOST_MESSAGE } from "../connectors/index.js";
 import { extractIOCs } from "../ioc/extractor.js";
 import { sanitizeToolOutputForIOCScan } from "../utils/metadata-filter.js";
 import { filterStderrNoise } from "../utils/stderr-filter.js";
@@ -517,6 +518,12 @@ export async function handleAnalyzeFile(
         timeout: effectiveTimeout,
         cwd: config.samplesDir,
       });
+
+      // Partial output could read as a clean result, so report the tool as failed.
+      if (result.connectionLost) {
+        toolsFailed.push({ name: tool.name, command: cmd, error: CONNECTION_LOST_MESSAGE });
+        continue;
+      }
 
       let stderr = result.stderr || "";
       stderr = filterStderrNoise(stderr);

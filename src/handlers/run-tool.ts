@@ -11,6 +11,7 @@ import { OUTPUT_SENTINEL } from "../tools/invoker.js";
 import { createHash } from "crypto";
 import { saveOversizedOutput } from "./output-spill.js";
 import { missingCommandNotes } from "../utils/target-arch.js";
+import { CONNECTION_LOST_MESSAGE } from "../connectors/index.js";
 
 /**
  * Pre-execution warning patterns for discouraged commands.
@@ -469,6 +470,21 @@ export async function handleRunTool(
     const stdoutTruncated = stdout.length > MAX_STDOUT_RESPONSE;
     const stderrTruncated = stderr.length > MAX_STDERR_RESPONSE;
     const truncated = stdoutTruncated || stderrTruncated;
+
+    if (result.connectionLost) {
+      return formatError("run_tool", new REMnuxError(
+        CONNECTION_LOST_MESSAGE,
+        "CONNECTION_LOST",
+        "connection",
+        "Check that the REMnux host is running. The command may have finished, so check its effects before you run it again",
+      ), startTime, {
+        command: fullCommand,
+        partial_stdout: stdout.slice(0, MAX_STDOUT_RESPONSE),
+        partial_stderr: stderr.slice(0, MAX_STDERR_RESPONSE),
+        // Output past the response cap is dropped too, on top of what the connection lost
+        ...(truncated && { partial_output_truncated: true }),
+      });
+    }
 
     // Line accounting only on the (rare) truncated path; the returned stdout
     // stays an exact slice with nothing appended, so a forged marker inside

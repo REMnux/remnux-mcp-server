@@ -47,17 +47,19 @@ export function formatResponse(
  * Build an error response envelope. Sets `isError: true` on the MCP result.
  *
  * When `error` is a REMnuxError, the envelope includes structured fields:
- * error_code, error_category, and remediation.
+ * error_code, error_category, and remediation. `data` holds anything the tool
+ * can still report, such as partial output.
  */
 export function formatError(
   tool: string,
   error: string | REMnuxError,
   startTime: number,
+  data: Record<string, unknown> = {},
 ): { content: Array<{ type: "text"; text: string }>; isError: true } {
   const envelope: ToolResponse = {
     success: false,
     tool,
-    data: {},
+    data,
     error: error instanceof REMnuxError ? error.message : error,
     metadata: { elapsed_ms: Date.now() - startTime },
   };

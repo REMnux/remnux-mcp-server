@@ -150,7 +150,9 @@ export class SSHConnector implements Connector {
           }
         });
 
-        stream.on("close", (code: number) => {
+        // ssh2 passes no code only when the connection or channel closed before sshd sent the
+        // command's exit status or signal.
+        stream.on("close", (code?: number) => {
           if (timedOut) return;
           clearTimeout(timer);
           if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
@@ -164,7 +166,7 @@ export class SSHConnector implements Connector {
           resolve({
             stdout: finalStdout,
             stderr: stderr.trim(),
-            exitCode: code,
+            ...(code === undefined ? { exitCode: -1, connectionLost: true } : { exitCode: code }),
           });
         });
       });
@@ -234,7 +236,9 @@ export class SSHConnector implements Connector {
           }
         });
 
-        stream.on("close", (code: number) => {
+        // ssh2 passes no code only when the connection or channel closed before sshd sent the
+        // command's exit status or signal.
+        stream.on("close", (code?: number) => {
           if (timedOut) return;
           clearTimeout(timer);
           if (stdout.length < MAX_OUTPUT_SIZE) stdout += outDec.end();
@@ -248,7 +252,7 @@ export class SSHConnector implements Connector {
           resolve({
             stdout: finalStdout,
             stderr: stderr.trim(),
-            exitCode: code,
+            ...(code === undefined ? { exitCode: -1, connectionLost: true } : { exitCode: code }),
           });
         });
       });

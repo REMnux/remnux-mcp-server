@@ -7,7 +7,15 @@ export interface ExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /**
+   * Set when the SSH connection or channel closed before sshd sent the command's exit status.
+   * The output may be partial, and exitCode is -1.
+   */
+  connectionLost?: true;
 }
+
+export const CONNECTION_LOST_MESSAGE =
+  "The SSH connection or channel closed before the command reported its exit status, so its output may be incomplete";
 
 export interface Connector {
   execute(command: string[], options?: ExecOptions): Promise<ExecResult>;

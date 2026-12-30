@@ -16,7 +16,7 @@ const TOKEN = "YARA family signature matched";
 /** Pushes the run past the 32 KB summary threshold. */
 const BULK = "section .text loaded at 0x401000\n".repeat(1100);
 
-type Result = { stdout: string; stderr: string; exitCode: number };
+type Result = { stdout: string; stderr: string; exitCode: number; connectionLost?: true };
 
 /** The path the handler passed to yara-forge. yara prints it back on every match line. */
 const targetOf = (cmd: string) => cmd.match(/'([^']+)'/)?.[1] ?? "";
@@ -61,6 +61,26 @@ describe("analyze_file: yara-forge in summary mode", () => {
     expect(data.full_output_hint).toContain(file);
     const written = vi.mocked(deps.connector.writeFile).mock.calls.find(([path]) => path === `/output/${file}`);
     for (const rule of RULES) expect(String(written?.[1])).toContain(rule);
+  });
+
+  it("reports a scan cut off by a lost connection as failed, not clean", async () => {
+    const deps = createMockDeps();
+    vi.mocked(deps.connector.execute).mockResolvedValue(
+      ok("/samples/sample.exe: PE32 executable (GUI) Intel 80386, for MS Windows"),
+    );
+    vi.mocked(deps.connector.executeShell).mockImplementation(async (cmd: string): Promise<Result> => {
+      if (cmd.startsWith("yara-forge")) {
+        return { stdout: "http://partial.example/x", stderr: "", exitCode: -1, connectionLost: true };
+      }
+      return ok("clean");
+    });
+    const { data } = parseEnvelope(await handleAnalyzeFile(deps, { file: "sample.exe", depth: "standard" }));
+    const named = (list: Array<{ name: string }>) => list.filter((t) => t.name === "yara-forge");
+    expect(named(data.tools_failed)).toEqual([
+      expect.objectContaining({ error: expect.stringContaining("closed before the command reported its exit status") }),
+    ]);
+    expect(named(data.tools_run ?? data.tools)).toEqual([]);
+    expect(JSON.stringify(data.iocs)).not.toContain("partial.example");
   });
 
   it("does not read a scan error as a match", async () => {
