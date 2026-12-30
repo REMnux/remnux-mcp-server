@@ -248,6 +248,18 @@ export class SSHConnector implements Connector {
     });
   }
 
+  // ssh2 2.x throws from createReadStream and createWriteStream if the connection
+  // dropped while the SFTP session was starting. The connector calls them inside an
+  // ssh2 callback, where an uncaught throw ends the server process, so return the
+  // error for the caller to reject with.
+  private openSftpStream<T>(open: () => T): T | Error {
+    try {
+      return open();
+    } catch (err) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   async writeFile(remotePath: string, content: Buffer): Promise<void> {
     const client = await this.connect();
 
@@ -257,7 +269,11 @@ export class SSHConnector implements Connector {
           return reject(new Error(`SFTP error: ${err.message}`));
         }
 
-        const writeStream = sftp.createWriteStream(remotePath);
+        const writeStream = this.openSftpStream(() => sftp.createWriteStream(remotePath));
+        if (writeStream instanceof Error) {
+          sftp.end();
+          return reject(new Error(`SFTP write error: ${writeStream.message}`));
+        }
 
         writeStream.on("error", (writeErr: Error) => {
           sftp.end();
@@ -285,8 +301,12 @@ export class SSHConnector implements Connector {
           return reject(new Error(`SFTP error: ${err.message}`));
         }
 
+        const writeStream = this.openSftpStream(() => sftp.createWriteStream(remotePath));
+        if (writeStream instanceof Error) {
+          sftp.end();
+          return reject(new Error(`SFTP write error: ${writeStream.message}`));
+        }
         const readStream = createReadStream(hostPath);
-        const writeStream = sftp.createWriteStream(remotePath);
 
         pipeline(readStream, writeStream)
           .then(() => {
@@ -312,7 +332,11 @@ export class SSHConnector implements Connector {
           return reject(new Error(`SFTP error: ${err.message}`));
         }
 
-        const readStream = sftp.createReadStream(remotePath);
+        const readStream = this.openSftpStream(() => sftp.createReadStream(remotePath));
+        if (readStream instanceof Error) {
+          sftp.end();
+          return reject(new Error(`SFTP read error: ${readStream.message}`));
+        }
         const writeStream = createWriteStream(hostPath);
 
         pipeline(readStream, writeStream)
